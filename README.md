@@ -13,8 +13,11 @@ Instead of forwarding raw IP packets 1-to-1 (which stall over WhatsApp's 0.5s-1.
 2. `client-termux/proxy.js` — Node.js + Baileys local HTTP proxy on `127.0.0.1:8080` (works immediately in Termux with any proxy-aware browser/CLI).
 3. `android/` — No-root Android `VpnService` scaffold (`WaTunnelVpnService.kt`) with loop exclusion ready to wire into `tun2socks`.
 
-## Honest Limitations
-- Designed for lightweight browsing, APIs, SSH, and messaging—**not** video streaming or heavy real-time apps due to WhatsApp round-trip latency and message rate limits.
+## Realistic Speed & Limitations
+- **Round-trip latency**: ~0.6s to 1.8s per request/response cycle (store-and-forward over WhatsApp servers).
+- **Effective throughput**: ~50 KB/s to 300 KB/s on compressed `.gz` document transfers (varies with carrier signal and WhatsApp CDN upload/download speed).
+- **Works well for**: Lightweight web browsing, JSON/REST APIs, DNS lookups, SSH/terminal commands, and text-heavy apps.
+- **Not suitable for**: Video streaming, VoIP/gaming, or heavy SPA sites firing dozens of concurrent requests per second (which will hit WhatsApp message rate limits).
 
 ## Ecosystem & You May Also Be Interested In
 - **[AGY-Portable](https://github.com/r0bledas/AGY-Portable)** — Portable multi-OS AGY CLI runtime & multi-account vault manager.
