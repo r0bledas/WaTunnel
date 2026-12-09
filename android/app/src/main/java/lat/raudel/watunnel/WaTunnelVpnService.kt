@@ -1,15 +1,12 @@
 package lat.raudel.watunnel
 
 import android.content.Intent
+import android.net.ProxyInfo
 import android.net.VpnService
+import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.util.Log
 
-/**
- * Android VpnService that establishes a local TUN interface (no root required),
- * excludes Termux & WhatsApp via addDisallowedApplication() to prevent VPN loops,
- * and hands the TUN fd to a local tun2socks engine pointing at 127.0.0.1:8080.
- */
 class WaTunnelVpnService : VpnService() {
     private var vpnInterface: ParcelFileDescriptor? = null
 
@@ -32,19 +29,21 @@ class WaTunnelVpnService : VpnService() {
             .addRoute("0.0.0.0", 0)
             .addDnsServer("1.1.1.1")
 
-        // Critical: exclude WhatsApp and Termux so tunnel transport packets bypass TUN
-        // and stay on the carrier's zero-rated WhatsApp path without looping.
-        for (pkg in listOf("com.whatsapp", "com.whatsapp.w4b", "com.termux", packageName)) {
+        // Exclude this app (embedded whatsmeow) & WhatsApp so zero-rated transport never loops
+        for (pkg in listOf(packageName, "com.whatsapp", "com.whatsapp.w4b")) {
             try {
                 builder.addDisallowedApplication(pkg)
-            } catch (_: Exception) {
-                // Package not installed on this device
-            }
+            } catch (_: Exception) {}
+        }
+
+        // Android 10+ native HTTP proxy routing through our embedded 127.0.0.1:8080 whatsmeow proxy
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            builder.setHttpProxy(ProxyInfo.buildDirectProxy("127.0.0.1", 8080))
         }
 
         vpnInterface = builder.establish()
-        val fd = vpnInterface?.fd ?: -1
-        Log.i(TAG, "WaTunnel TUN established (fd=$fd). Point tun2socks -> 127.0.0.1:8080")
+        isRunning = vpnInterface != null
+        Log.i(TAG, "WaTunnel VPN established (running=$isRunning)")
     }
 
     private fun stopTunnel() {
@@ -52,6 +51,7 @@ class WaTunnelVpnService : VpnService() {
             vpnInterface?.close()
         } catch (_: Exception) {}
         vpnInterface = null
+        isRunning = false
     }
 
     override fun onDestroy() {
@@ -62,5 +62,6 @@ class WaTunnelVpnService : VpnService() {
     companion object {
         const val TAG = "WaTunnelVpn"
         const val ACTION_STOP = "lat.raudel.watunnel.STOP"
+        @Volatile var isRunning: Boolean = false
     }
 }
