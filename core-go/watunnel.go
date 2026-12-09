@@ -132,6 +132,7 @@ var (
 	pendMu     sync.Mutex
 	tcpStreams = map[string]*tcpStream{}
 	tcpMu      sync.Mutex
+	tcpSem     = make(chan struct{}, 6)
 )
 
 func logf(format string, args ...any) {
@@ -334,6 +335,13 @@ func sendTunnelHTTP(method, targetURL string, headers map[string]string, body []
 }
 
 func handleConnect(w http.ResponseWriter, r *http.Request) {
+	select {
+	case tcpSem <- struct{}{}:
+	default:
+		http.Error(w, "WaTunnel busy (max 6 concurrent streams)", http.StatusServiceUnavailable)
+		return
+	}
+
 	host, portStr, err := net.SplitHostPort(r.Host)
 	if err != nil {
 		host = r.Host
@@ -344,9 +352,27 @@ func handleConnect(w http.ResponseWriter, r *http.Request) {
 		port = 443
 	}
 
+	hj, ok := w.(http.Hijacker)
+	if !ok {
+		<-tcpSem
+		http.Error(w, "Hijacking not supported", http.StatusInternalServerError)
+		return
+	}
+	conn, rw, err := hj.Hijack()
+	if err != nil {
+		<-tcpSem
+		return
+	}
+	if _, err := conn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
+		_ = conn.Close()
+		<-tcpSem
+		return
+	}
+
 	sid := randID()
 	st := &tcpStream{
 		id:      sid,
+		conn:    conn,
 		openCh:  make(chan TunnelPacket, 1),
 		rxBuf:   map[int][]byte{},
 		closeAt: -1,
@@ -355,62 +381,49 @@ func handleConnect(w http.ResponseWriter, r *http.Request) {
 	tcpStreams[sid] = st
 	tcpMu.Unlock()
 
+	var releaseOnce sync.Once
 	cleanup := func() {
 		st.close()
 		tcpMu.Lock()
 		delete(tcpStreams, sid)
 		tcpMu.Unlock()
+		releaseOnce.Do(func() { <-tcpSem })
 	}
 
-	logf("TX CONNECT %s -> %s:%d", sid, host, port)
-	if err := sendReqJSON(map[string]any{
-		"id":   sid,
-		"kind": "tcp_open",
-		"host": host,
-		"port": port,
-	}); err != nil {
-		cleanup()
-		http.Error(w, "WaTunnel CONNECT error: "+err.Error(), http.StatusBadGateway)
-		return
-	}
-
-	select {
-	case res := <-st.openCh:
-		if !res.OK {
-			cleanup()
-			http.Error(w, "WaTunnel exit dial failed: "+res.Error, http.StatusBadGateway)
-			return
-		}
-	case <-time.After(20 * time.Second):
-		cleanup()
-		http.Error(w, "WaTunnel CONNECT timeout", http.StatusGatewayTimeout)
-		return
-	}
-
-	hj, ok := w.(http.Hijacker)
-	if !ok {
-		cleanup()
-		http.Error(w, "Hijacking not supported", http.StatusInternalServerError)
-		return
-	}
-	conn, rw, err := hj.Hijack()
-	if err != nil {
-		cleanup()
-		return
-	}
-	if _, err := conn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
-		_ = conn.Close()
-		cleanup()
-		return
-	}
-	st.attachConn(conn)
-
-	// Read from local client (Chrome/app) with 120ms / 24KB batching -> WhatsApp
+	// Zero-RTT: grab initial TLS ClientHello and combine it with tcp_open into ONE WhatsApp packet
 	go func() {
 		defer func() {
 			_ = sendReqJSON(map[string]any{"id": sid, "kind": "tcp_close", "seq": 0})
 			cleanup()
 		}()
+
+		var initBuf bytes.Buffer
+		if n := rw.Reader.Buffered(); n > 0 {
+			pre := make([]byte, n)
+			if k, _ := io.ReadFull(rw.Reader, pre); k > 0 {
+				initBuf.Write(pre[:k])
+			}
+		}
+		if initBuf.Len() == 0 {
+			tmp0 := make([]byte, 16384)
+			_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+			n, _ := conn.Read(tmp0)
+			if n > 0 {
+				initBuf.Write(tmp0[:n])
+			}
+		}
+
+		logf("TX 0RTT %s -> %s:%d (%dB)", sid, host, port, initBuf.Len())
+		if err := sendReqJSON(map[string]any{
+			"id":       sid,
+			"kind":     "tcp_open",
+			"host":     host,
+			"port":     port,
+			"zero_rtt": true,
+			"b64":      base64.StdEncoding.EncodeToString(initBuf.Bytes()),
+		}); err != nil {
+			return
+		}
 
 		txSeq := 0
 		flushChunk := func(data []byte) bool {
@@ -425,16 +438,6 @@ func handleConnect(w http.ResponseWriter, r *http.Request) {
 			})
 			txSeq++
 			return err == nil
-		}
-
-		// Drain any already-buffered bytes from http.Server bufio.Reader
-		if n := rw.Reader.Buffered(); n > 0 {
-			pre := make([]byte, n)
-			if k, _ := io.ReadFull(rw.Reader, pre); k > 0 {
-				if !flushChunk(pre[:k]) {
-					return
-				}
-			}
 		}
 
 		tmp := make([]byte, 16384)
@@ -570,6 +573,47 @@ func PairPhone(phone string) (string, error) {
 	}
 	logf("Pairing code ready: %s (paste into WhatsApp -> Linked Devices)", code)
 	return code, nil
+}
+
+func CheckUpdate(currentVer string) string {
+	tp, err := sendTunnelHTTP(
+		"GET",
+		"https://api.github.com/repos/r0bledas/WaTunnel/releases/latest",
+		map[string]string{
+			"User-Agent": "WaTunnel/" + currentVer,
+			"Accept":     "application/vnd.github+json",
+		},
+		nil,
+	)
+	if err != nil {
+		return "ERROR|" + err.Error()
+	}
+	raw, err := base64.StdEncoding.DecodeString(tp.BodyB64)
+	if err != nil {
+		return "ERROR|invalid response"
+	}
+	var rel struct {
+		TagName string `json:"tag_name"`
+		HTMLURL string `json:"html_url"`
+		Assets  []struct {
+			Name               string `json:"name"`
+			BrowserDownloadURL string `json:"browser_download_url"`
+		} `json:"assets"`
+	}
+	if err := json.Unmarshal(raw, &rel); err != nil || rel.TagName == "" {
+		return "ERROR|parse failed"
+	}
+	apkURL := rel.HTMLURL
+	for _, a := range rel.Assets {
+		if strings.HasSuffix(strings.ToLower(a.Name), ".apk") {
+			apkURL = a.BrowserDownloadURL
+			break
+		}
+	}
+	if strings.TrimPrefix(rel.TagName, "v") == strings.TrimPrefix(currentVer, "v") {
+		return "UP_TO_DATE|" + rel.TagName
+	}
+	return "UPDATE|" + rel.TagName + "|" + apkURL
 }
 
 func TestFetch(targetURL string) string {

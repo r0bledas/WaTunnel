@@ -141,9 +141,9 @@ class TcpStream:
             buf = bytearray()
             last_flush = time.time()
             while not self.closed:
-                if time.time() - self.last_active > 120:
+                if time.time() - self.last_active > 90:
                     break
-                rlist, _, _ = select.select([self.sock], [], [], 0.12)
+                rlist, _, _ = select.select([self.sock], [], [], 0.08)
                 if rlist:
                     try:
                         chunk = self.sock.recv(32768)
@@ -157,7 +157,8 @@ class TcpStream:
                         buf.extend(chunk)
                         self.last_active = time.time()
                 now = time.time()
-                if buf and (len(buf) >= 40960 or (now - last_flush) >= 0.18):
+                flush_window = 0.08 if self.tx_seq == 0 else 0.18
+                if buf and (len(buf) >= 40960 or (now - last_flush) >= flush_window):
                     self._flush_buf(buf)
                     buf.clear()
                     last_flush = now
@@ -192,29 +193,55 @@ class TcpStream:
             self.close_local()
 
 
+NOISY_DOMAINS = (
+    "datadoghq.com",
+    "crashlytics.com",
+    "app-measurement.com",
+    "firebaselogging-pa.googleapis.com",
+)
+
+
 def handle_tcp_open(chat_id, spec):
     sid = spec.get("id", "")
     host = spec.get("host", "")
     port = int(spec.get("port", 443))
+    zero_rtt = bool(spec.get("zero_rtt", False))
+    init_b64 = spec.get("b64") or ""
+
+    if any(host.endswith(d) for d in NOISY_DOMAINS):
+        print(f"[WaTunnel] DROP noisy host {host}:{port}", flush=True)
+        send_tunnel_packet(chat_id, sid, {"id": sid, "kind": "tcp_close", "seq": 0})
+        return
+
     try:
-        sock = socket.create_connection((host, port), timeout=15)
+        sock = socket.create_connection((host, port), timeout=12)
+        if init_b64:
+            sock.sendall(base64.b64decode(init_b64))
         st = TcpStream(sid, chat_id, sock)
         with _TCP_LOCK:
             old = _TCP_STREAMS.get(sid)
             if old:
                 old.close_local()
+            # Keep max 8 concurrent streams to avoid WAHA send backlog
+            while len(_TCP_STREAMS) >= 8:
+                oldest_id = min(_TCP_STREAMS, key=lambda k: _TCP_STREAMS[k].last_active)
+                _TCP_STREAMS[oldest_id].close_local()
             _TCP_STREAMS[sid] = st
-        send_tunnel_packet(chat_id, sid, {"id": sid, "kind": "tcp_open", "ok": True})
+        if not zero_rtt:
+            send_tunnel_packet(chat_id, sid, {"id": sid, "kind": "tcp_open", "ok": True})
         threading.Thread(target=st.reader_loop, daemon=True).start()
-        print(f"[WaTunnel] TCP OPEN {sid} -> {host}:{port}", flush=True)
+        print(f"[WaTunnel] TCP OPEN{'(0RTT)' if zero_rtt else ''} {sid} -> {host}:{port} (init={len(init_b64)}b64)", flush=True)
     except Exception as exc:
         print(f"[WaTunnel] TCP OPEN FAIL {sid} -> {host}:{port}: {exc}", flush=True)
-        send_tunnel_packet(chat_id, sid, {
-            "id": sid,
-            "kind": "tcp_open",
-            "ok": False,
-            "error": str(exc),
-        })
+        if zero_rtt:
+            send_tunnel_packet(chat_id, sid, {"id": sid, "kind": "tcp_close", "seq": 0})
+        else:
+            send_tunnel_packet(chat_id, sid, {
+                "id": sid,
+                "kind": "tcp_open",
+                "ok": False,
+                "error": str(exc),
+            })
 
 
 def handle_tcp_data(spec):
@@ -314,7 +341,7 @@ class ExitNodeHandler(BaseHTTPRequestHandler):
         self._reply(200, {
             "status": "running",
             "service": "WaTunnel-ExitNode",
-            "version": "0.3.0",
+            "version": "0.5.0",
             "port": PORT,
             "active_tcp_streams": active_tcp,
         })

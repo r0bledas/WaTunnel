@@ -5,6 +5,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
+import android.net.Uri
 import android.net.VpnService
 import android.os.Bundle
 import android.view.Gravity
@@ -75,8 +76,10 @@ class MainActivity : Activity() {
             setPadding(0, 14, 0, 20)
         }
         val testBtn = makeBtn("TEST HTTP") { runTest() }
+        val updBtn = makeBtn("UPDATE (GH)") { checkGitHubUpdate() }
         val resetBtn = makeBtn("RESET AUTH") { resetAuth() }
-        btnRow2.addView(testBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = 12 })
+        btnRow2.addView(testBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = 8 })
+        btnRow2.addView(updBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = 8 })
         btnRow2.addView(resetBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         root.addView(btnRow2)
 
@@ -194,6 +197,30 @@ class MainActivity : Activity() {
         Thread {
             val res = Watunnelcore.testFetch("http://example.com")
             appendLog(res)
+        }.start()
+    }
+
+    private fun checkGitHubUpdate() {
+        appendLog("Checking GitHub releases via WhatsApp tunnel...")
+        Thread {
+            val res = Watunnelcore.checkUpdate("v0.5.0")
+            val parts = res.split("|")
+            when (parts.firstOrNull()) {
+                "UP_TO_DATE" -> appendLog("Already up to date (${parts.getOrNull(1) ?: "v0.5.0"}).")
+                "UPDATE" -> {
+                    val tag = parts.getOrNull(1) ?: ""
+                    val url = parts.getOrNull(2) ?: "https://github.com/r0bledas/WaTunnel/releases/latest"
+                    appendLog("New release available: $tag -> opening download...")
+                    runOnUiThread {
+                        try {
+                            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                        } catch (e: Exception) {
+                            appendLog("Open URL failed: ${e.message} ($url)")
+                        }
+                    }
+                }
+                else -> appendLog("Update check: $res")
+            }
         }.start()
     }
 
