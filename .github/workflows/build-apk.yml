@@ -61,14 +61,25 @@ jobs:
           ls -lh app/build/outputs/apk/debug/app-debug.apk
           cp app/build/outputs/apk/debug/app-debug.apk ../WaTunnel.apk
 
+      - name: Build Native Go Exit Node (Windows x64)
+        working-directory: exit-go
+        run: |
+          go mod tidy
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags="-s -w" -o ../watunnel-exit-win64.exe .
+          ls -lh ../watunnel-exit-win64.exe
+
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: WaTunnel-APK
-          path: WaTunnel.apk
+          path: |
+            WaTunnel.apk
+            watunnel-exit-win64.exe
 
       - name: Publish Release Asset on Tag
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: WaTunnel.apk
+          files: |
+            WaTunnel.apk
+            watunnel-exit-win64.exe

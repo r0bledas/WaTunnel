@@ -45,6 +45,7 @@ type TunnelPacket struct {
 	OK      bool              `json:"ok"`
 	Seq     int               `json:"seq"`
 	B64     string            `json:"b64"`
+	Items   []TunnelPacket    `json:"items"`
 }
 
 type tcpStream struct {
@@ -132,7 +133,13 @@ var (
 	pendMu     sync.Mutex
 	tcpStreams = map[string]*tcpStream{}
 	tcpMu      sync.Mutex
-	tcpSem     = make(chan struct{}, 6)
+	tcpSem     = make(chan struct{}, 8)
+
+	txQueue     []map[string]any
+	txSize      int
+	txMu        sync.Mutex
+	txWake      = make(chan struct{}, 1)
+	flusherOnce sync.Once
 )
 
 func logf(format string, args ...any) {
@@ -178,7 +185,63 @@ func gunzipPacket(raw []byte) (TunnelPacket, error) {
 	return tp, err
 }
 
-func sendReqJSON(spec map[string]any) error {
+func gzipBytes(raw []byte) ([]byte, error) {
+	var b bytes.Buffer
+	gw, err := gzip.NewWriterLevel(&b, gzip.DefaultCompression)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := gw.Write(raw); err != nil {
+		return nil, err
+	}
+	if err := gw.Close(); err != nil {
+		return nil, err
+	}
+	return b.Bytes(), nil
+}
+
+func startTxFlusher() {
+	flusherOnce.Do(func() {
+		go func() {
+			ticker := time.NewTicker(90 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ticker.C:
+				case <-txWake:
+				}
+				txMu.Lock()
+				if len(txQueue) == 0 {
+					txMu.Unlock()
+					continue
+				}
+				items := txQueue
+				txQueue = nil
+				txSize = 0
+				txMu.Unlock()
+
+				if len(items) == 1 {
+					_ = sendReqJSONDirect(items[0])
+					continue
+				}
+				raw, err := json.Marshal(items)
+				if err != nil {
+					continue
+				}
+				gz, err := gzipBytes(raw)
+				if err != nil {
+					continue
+				}
+				_ = sendReqJSONDirect(map[string]any{
+					"kind":   "batch",
+					"gz_b64": base64.StdEncoding.EncodeToString(gz),
+				})
+			}
+		}()
+	})
+}
+
+func sendReqJSONDirect(spec map[string]any) error {
 	if client == nil || !client.IsConnected() || targetJID.User == "" {
 		return fmt.Errorf("WhatsApp not connected")
 	}
@@ -193,7 +256,39 @@ func sendReqJSON(spec map[string]any) error {
 	return err
 }
 
+func sendReqJSON(spec map[string]any) error {
+	if client == nil || !client.IsConnected() || targetJID.User == "" {
+		return fmt.Errorf("WhatsApp not connected")
+	}
+	startTxFlusher()
+	est := 96
+	if s, ok := spec["b64"].(string); ok {
+		est += len(s)
+	}
+	if s, ok := spec["body_b64"].(string); ok {
+		est += len(s)
+	}
+	txMu.Lock()
+	txQueue = append(txQueue, spec)
+	txSize += est
+	wake := txSize >= 24000
+	txMu.Unlock()
+	if wake {
+		select {
+		case txWake <- struct{}{}:
+		default:
+		}
+	}
+	return nil
+}
+
 func deliverPacket(tp TunnelPacket) {
+	if tp.Kind == "batch" {
+		for _, item := range tp.Items {
+			deliverPacket(item)
+		}
+		return
+	}
 	switch tp.Kind {
 	case "tcp_open":
 		tcpMu.Lock()

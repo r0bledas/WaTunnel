@@ -203,10 +203,10 @@ class MainActivity : Activity() {
     private fun checkGitHubUpdate() {
         appendLog("Checking GitHub releases via WhatsApp tunnel...")
         Thread {
-            val res = Watunnelcore.checkUpdate("v0.5.0")
+            val res = Watunnelcore.checkUpdate("v0.6.0")
             val parts = res.split("|")
             when (parts.firstOrNull()) {
-                "UP_TO_DATE" -> appendLog("Already up to date (${parts.getOrNull(1) ?: "v0.5.0"}).")
+                "UP_TO_DATE" -> appendLog("Already up to date (${parts.getOrNull(1) ?: "v0.6.0"}).")
                 "UPDATE" -> {
                     val tag = parts.getOrNull(1) ?: ""
                     val url = parts.getOrNull(2) ?: "https://github.com/r0bledas/WaTunnel/releases/latest"
