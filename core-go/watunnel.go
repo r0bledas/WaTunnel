@@ -560,6 +560,18 @@ func Start(dataDir string, cb Callback) error {
 	return nil
 }
 
+func PairPhone(phone string) (string, error) {
+	if client == nil {
+		return "", fmt.Errorf("engine not started")
+	}
+	code, err := client.PairPhone(context.Background(), phone, true, whatsmeow.PairClientSafari, "Safari (iOS)")
+	if err != nil {
+		return "", err
+	}
+	logf("Pairing code ready: %s (paste into WhatsApp -> Linked Devices)", code)
+	return code, nil
+}
+
 func TestFetch(targetURL string) string {
 	tp, err := sendTunnelHTTP("GET", targetURL, map[string]string{"User-Agent": "WaTunnel/0.3"}, nil)
 	if err != nil {

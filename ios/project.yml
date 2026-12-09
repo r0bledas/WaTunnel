@@ -1,0 +1,30 @@
+name: WaTunnel
+options:
+  bundleIdPrefix: lat.raudel
+  deploymentTarget:
+    iOS: "17.0"
+targets:
+  WaTunnel:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: WaTunnel
+    info:
+      path: WaTunnel/Info.plist
+    dependencies:
+      - framework: Frameworks/Watunnelcore.xcframework
+        embed: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: lat.raudel.watunnel
+        PRODUCT_NAME: WaTunnel
+        MARKETING_VERSION: "0.4.0"
+        CURRENT_PROJECT_VERSION: "4"
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: NO
+        ENABLE_BITCODE: NO
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-ObjC"
