@@ -133,7 +133,7 @@ func handleEvent(evt any) {
 			cap := strings.TrimSpace(doc.GetCaption())
 			if strings.HasPrefix(cap, "!WTUN_FILE:") {
 				go func() {
-					data, err := client.Download(doc)
+					data, err := client.Download(context.Background(), doc)
 					if err != nil {
 						logf("File download error: %v", err)
 						return
@@ -261,11 +261,11 @@ func Start(dataDir string, cb Callback) error {
 		return err
 	}
 	dbPath := filepath.Join(dataDir, "watunnel.db")
-	container, err := sqlstore.New("sqlite", "file:"+dbPath+"?_pragma=foreign_keys(1)", waLog.Noop)
+	container, err := sqlstore.New(context.Background(), "sqlite", "file:"+dbPath+"?_pragma=foreign_keys(1)", waLog.Noop)
 	if err != nil {
 		return err
 	}
-	deviceStore, err := container.GetFirstDevice()
+	deviceStore, err := container.GetFirstDevice(context.Background())
 	if err != nil {
 		return err
 	}
