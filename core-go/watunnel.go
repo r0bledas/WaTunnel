@@ -10,9 +10,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -33,22 +35,103 @@ type Callback interface {
 	OnLog(line string)
 }
 
-type TunnelResponse struct {
+type TunnelPacket struct {
 	ID      string            `json:"id"`
+	Kind    string            `json:"kind"`
 	Status  int               `json:"status"`
 	Headers map[string]string `json:"headers"`
 	BodyB64 string            `json:"body_b64"`
 	Error   string            `json:"error"`
+	OK      bool              `json:"ok"`
+	Seq     int               `json:"seq"`
+	B64     string            `json:"b64"`
+}
+
+type tcpStream struct {
+	id      string
+	conn    net.Conn
+	openCh  chan TunnelPacket
+	mu      sync.Mutex
+	rxNext  int
+	rxBuf   map[int][]byte
+	closeAt int
+	closed  bool
+}
+
+func (s *tcpStream) attachConn(c net.Conn) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.conn = c
+	s.flushLocked()
+}
+
+func (s *tcpStream) onData(seq int, data []byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
+	s.rxBuf[seq] = data
+	s.flushLocked()
+}
+
+func (s *tcpStream) onRemoteClose(seq int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closeAt = seq
+	s.flushLocked()
+}
+
+func (s *tcpStream) flushLocked() {
+	if s.conn == nil || s.closed {
+		return
+	}
+	for {
+		chunk, ok := s.rxBuf[s.rxNext]
+		if !ok {
+			break
+		}
+		delete(s.rxBuf, s.rxNext)
+		s.rxNext++
+		if len(chunk) > 0 {
+			if _, err := s.conn.Write(chunk); err != nil {
+				s.closeLocked()
+				return
+			}
+		}
+	}
+	if s.closeAt >= 0 && s.rxNext >= s.closeAt {
+		s.closeLocked()
+	}
+}
+
+func (s *tcpStream) closeLocked() {
+	if s.closed {
+		return
+	}
+	s.closed = true
+	if s.conn != nil {
+		_ = s.conn.Close()
+	}
+}
+
+func (s *tcpStream) close() {
+	s.mu.Lock()
+	s.closeLocked()
+	s.mu.Unlock()
 }
 
 var (
-	mu        sync.Mutex
-	client    *whatsmeow.Client
-	httpSrv   *http.Server
-	targetJID types.JID
-	cbRef     Callback
-	pending   = map[string]chan TunnelResponse{}
-	pendMu    sync.Mutex
+	mu         sync.Mutex
+	sendMu     sync.Mutex
+	client     *whatsmeow.Client
+	httpSrv    *http.Server
+	targetJID  types.JID
+	cbRef      Callback
+	pending    = map[string]chan TunnelPacket{}
+	pendMu     sync.Mutex
+	tcpStreams = map[string]*tcpStream{}
+	tcpMu      sync.Mutex
 )
 
 func logf(format string, args ...any) {
@@ -79,31 +162,79 @@ func unwrapMsg(m *waE2E.Message) *waE2E.Message {
 	return cur
 }
 
-func gunzipJSON(raw []byte) (TunnelResponse, error) {
-	var tr TunnelResponse
+func gunzipPacket(raw []byte) (TunnelPacket, error) {
+	var tp TunnelPacket
 	gr, err := gzip.NewReader(bytes.NewReader(raw))
 	if err != nil {
-		return tr, err
+		return tp, err
 	}
 	defer gr.Close()
 	dec, err := io.ReadAll(gr)
 	if err != nil {
-		return tr, err
+		return tp, err
 	}
-	err = json.Unmarshal(dec, &tr)
-	return tr, err
+	err = json.Unmarshal(dec, &tp)
+	return tp, err
 }
 
-func deliverResponse(tr TunnelResponse) {
+func sendReqJSON(spec map[string]any) error {
+	if client == nil || !client.IsConnected() || targetJID.User == "" {
+		return fmt.Errorf("WhatsApp not connected")
+	}
+	rawSpec, err := json.Marshal(spec)
+	if err != nil {
+		return err
+	}
+	msg := &waE2E.Message{Conversation: proto.String("!WTUN_REQ:" + string(rawSpec))}
+	sendMu.Lock()
+	defer sendMu.Unlock()
+	_, err = client.SendMessage(context.Background(), targetJID, msg)
+	return err
+}
+
+func deliverPacket(tp TunnelPacket) {
+	switch tp.Kind {
+	case "tcp_open":
+		tcpMu.Lock()
+		st := tcpStreams[tp.ID]
+		tcpMu.Unlock()
+		if st != nil {
+			select {
+			case st.openCh <- tp:
+			default:
+			}
+		}
+		return
+	case "tcp_data":
+		tcpMu.Lock()
+		st := tcpStreams[tp.ID]
+		tcpMu.Unlock()
+		if st != nil {
+			raw, err := base64.StdEncoding.DecodeString(tp.B64)
+			if err == nil {
+				st.onData(tp.Seq, raw)
+			}
+		}
+		return
+	case "tcp_close":
+		tcpMu.Lock()
+		st := tcpStreams[tp.ID]
+		tcpMu.Unlock()
+		if st != nil {
+			st.onRemoteClose(tp.Seq)
+		}
+		return
+	}
+
 	pendMu.Lock()
-	ch, ok := pending[tr.ID]
+	ch, ok := pending[tp.ID]
 	if ok {
-		delete(pending, tr.ID)
+		delete(pending, tp.ID)
 	}
 	pendMu.Unlock()
 	if ok {
 		select {
-		case ch <- tr:
+		case ch <- tp:
 		default:
 		}
 	}
@@ -138,13 +269,12 @@ func handleEvent(evt any) {
 						logf("File download error: %v", err)
 						return
 					}
-					tr, err := gunzipJSON(data)
+					tp, err := gunzipPacket(data)
 					if err != nil {
 						logf("File gunzip error: %v", err)
 						return
 					}
-					logf("Received !WTUN_FILE id=%s (%d bytes)", tr.ID, len(data))
-					deliverResponse(tr)
+					deliverPacket(tp)
 				}()
 				return
 			}
@@ -160,9 +290,8 @@ func handleEvent(evt any) {
 			}
 			if err := json.Unmarshal([]byte(strings.TrimSpace(txt[len("!WTUN_RES:"):])), &env); err == nil {
 				if raw, err := base64.StdEncoding.DecodeString(env.GzB64); err == nil {
-					if tr, err := gunzipJSON(raw); err == nil {
-						logf("Received !WTUN_RES id=%s (status=%d)", tr.ID, tr.Status)
-						deliverResponse(tr)
+					if tp, err := gunzipPacket(raw); err == nil {
+						deliverPacket(tp)
 					}
 				}
 			}
@@ -170,12 +299,9 @@ func handleEvent(evt any) {
 	}
 }
 
-func sendTunnelHTTP(method, targetURL string, headers map[string]string, body []byte) (TunnelResponse, error) {
-	if client == nil || !client.IsConnected() || targetJID.User == "" {
-		return TunnelResponse{}, fmt.Errorf("WhatsApp not connected")
-	}
+func sendTunnelHTTP(method, targetURL string, headers map[string]string, body []byte) (TunnelPacket, error) {
 	id := randID()
-	ch := make(chan TunnelResponse, 1)
+	ch := make(chan TunnelPacket, 1)
 	pendMu.Lock()
 	pending[id] = ch
 	pendMu.Unlock()
@@ -188,31 +314,166 @@ func sendTunnelHTTP(method, targetURL string, headers map[string]string, body []
 		"headers":  headers,
 		"body_b64": base64.StdEncoding.EncodeToString(body),
 	}
-	rawSpec, _ := json.Marshal(spec)
-	msg := &waE2E.Message{Conversation: proto.String("!WTUN_REQ:" + string(rawSpec))}
-	logf("TX !WTUN_REQ id=%s %s %s", id, method, targetURL)
-	if _, err := client.SendMessage(context.Background(), targetJID, msg); err != nil {
+	logf("TX HTTP id=%s %s %s", id, method, targetURL)
+	if err := sendReqJSON(spec); err != nil {
 		pendMu.Lock()
 		delete(pending, id)
 		pendMu.Unlock()
-		return TunnelResponse{}, err
+		return TunnelPacket{}, err
 	}
 
 	select {
-	case tr := <-ch:
-		return tr, nil
+	case tp := <-ch:
+		return tp, nil
 	case <-time.After(45 * time.Second):
 		pendMu.Lock()
 		delete(pending, id)
 		pendMu.Unlock()
-		return TunnelResponse{}, fmt.Errorf("timeout waiting for exit node")
+		return TunnelPacket{}, fmt.Errorf("timeout waiting for exit node")
 	}
+}
+
+func handleConnect(w http.ResponseWriter, r *http.Request) {
+	host, portStr, err := net.SplitHostPort(r.Host)
+	if err != nil {
+		host = r.Host
+		portStr = "443"
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port <= 0 {
+		port = 443
+	}
+
+	sid := randID()
+	st := &tcpStream{
+		id:      sid,
+		openCh:  make(chan TunnelPacket, 1),
+		rxBuf:   map[int][]byte{},
+		closeAt: -1,
+	}
+	tcpMu.Lock()
+	tcpStreams[sid] = st
+	tcpMu.Unlock()
+
+	cleanup := func() {
+		st.close()
+		tcpMu.Lock()
+		delete(tcpStreams, sid)
+		tcpMu.Unlock()
+	}
+
+	logf("TX CONNECT %s -> %s:%d", sid, host, port)
+	if err := sendReqJSON(map[string]any{
+		"id":   sid,
+		"kind": "tcp_open",
+		"host": host,
+		"port": port,
+	}); err != nil {
+		cleanup()
+		http.Error(w, "WaTunnel CONNECT error: "+err.Error(), http.StatusBadGateway)
+		return
+	}
+
+	select {
+	case res := <-st.openCh:
+		if !res.OK {
+			cleanup()
+			http.Error(w, "WaTunnel exit dial failed: "+res.Error, http.StatusBadGateway)
+			return
+		}
+	case <-time.After(20 * time.Second):
+		cleanup()
+		http.Error(w, "WaTunnel CONNECT timeout", http.StatusGatewayTimeout)
+		return
+	}
+
+	hj, ok := w.(http.Hijacker)
+	if !ok {
+		cleanup()
+		http.Error(w, "Hijacking not supported", http.StatusInternalServerError)
+		return
+	}
+	conn, rw, err := hj.Hijack()
+	if err != nil {
+		cleanup()
+		return
+	}
+	if _, err := conn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
+		_ = conn.Close()
+		cleanup()
+		return
+	}
+	st.attachConn(conn)
+
+	// Read from local client (Chrome/app) with 120ms / 24KB batching -> WhatsApp
+	go func() {
+		defer func() {
+			_ = sendReqJSON(map[string]any{"id": sid, "kind": "tcp_close", "seq": 0})
+			cleanup()
+		}()
+
+		txSeq := 0
+		flushChunk := func(data []byte) bool {
+			if len(data) == 0 {
+				return true
+			}
+			err := sendReqJSON(map[string]any{
+				"id":   sid,
+				"kind": "tcp_data",
+				"seq":  txSeq,
+				"b64":  base64.StdEncoding.EncodeToString(data),
+			})
+			txSeq++
+			return err == nil
+		}
+
+		// Drain any already-buffered bytes from http.Server bufio.Reader
+		if n := rw.Reader.Buffered(); n > 0 {
+			pre := make([]byte, n)
+			if k, _ := io.ReadFull(rw.Reader, pre); k > 0 {
+				if !flushChunk(pre[:k]) {
+					return
+				}
+			}
+		}
+
+		tmp := make([]byte, 16384)
+		var batch bytes.Buffer
+		for {
+			_ = conn.SetReadDeadline(time.Now().Add(120 * time.Millisecond))
+			n, rerr := conn.Read(tmp)
+			if n > 0 {
+				batch.Write(tmp[:n])
+				if batch.Len() >= 24576 {
+					if !flushChunk(batch.Bytes()) {
+						return
+					}
+					batch.Reset()
+				}
+			}
+			if rerr != nil {
+				if ne, ok := rerr.(net.Error); ok && ne.Timeout() {
+					if batch.Len() > 0 {
+						if !flushChunk(batch.Bytes()) {
+							return
+						}
+						batch.Reset()
+					}
+					continue
+				}
+				if batch.Len() > 0 {
+					_ = flushChunk(batch.Bytes())
+				}
+				return
+			}
+		}
+	}()
 }
 
 func startLocalProxy() {
 	mux := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodConnect {
-			http.Error(w, "HTTPS CONNECT tunneling coming in v0.3; use HTTP URLs for now", http.StatusNotImplemented)
+			handleConnect(w, r)
 			return
 		}
 		body, _ := io.ReadAll(io.LimitReader(r.Body, 512*1024))
@@ -222,28 +483,28 @@ func startLocalProxy() {
 				hdrs[k] = vals[0]
 			}
 		}
-		tr, err := sendTunnelHTTP(r.Method, r.URL.String(), hdrs, body)
+		tp, err := sendTunnelHTTP(r.Method, r.URL.String(), hdrs, body)
 		if err != nil {
 			http.Error(w, "WaTunnel error: "+err.Error(), http.StatusBadGateway)
 			return
 		}
-		if ct, ok := tr.Headers["Content-Type"]; ok && ct != "" {
+		if ct, ok := tp.Headers["Content-Type"]; ok && ct != "" {
 			w.Header().Set("Content-Type", ct)
 		}
-		status := tr.Status
+		status := tp.Status
 		if status == 0 {
 			status = 200
 		}
 		w.WriteHeader(status)
-		if tr.BodyB64 != "" {
-			if raw, err := base64.StdEncoding.DecodeString(tr.BodyB64); err == nil {
+		if tp.BodyB64 != "" {
+			if raw, err := base64.StdEncoding.DecodeString(tp.BodyB64); err == nil {
 				_, _ = w.Write(raw)
 			}
 		}
 	})
 	httpSrv = &http.Server{Addr: "127.0.0.1:8080", Handler: mux}
 	go func() {
-		logf("Local proxy listening on http://127.0.0.1:8080")
+		logf("Local HTTP/HTTPS proxy listening on 127.0.0.1:8080")
 		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			logf("Proxy error: %v", err)
 		}
@@ -300,16 +561,16 @@ func Start(dataDir string, cb Callback) error {
 }
 
 func TestFetch(targetURL string) string {
-	tr, err := sendTunnelHTTP("GET", targetURL, map[string]string{"User-Agent": "WaTunnel/0.2"}, nil)
+	tp, err := sendTunnelHTTP("GET", targetURL, map[string]string{"User-Agent": "WaTunnel/0.3"}, nil)
 	if err != nil {
 		return "Error: " + err.Error()
 	}
-	raw, _ := base64.StdEncoding.DecodeString(tr.BodyB64)
+	raw, _ := base64.StdEncoding.DecodeString(tp.BodyB64)
 	preview := string(raw)
 	if len(preview) > 220 {
 		preview = preview[:220] + "..."
 	}
-	return fmt.Sprintf("HTTP %d (%d bytes): %s", tr.Status, len(raw), preview)
+	return fmt.Sprintf("HTTP %d (%d bytes): %s", tp.Status, len(raw), preview)
 }
 
 func Stop() {
@@ -319,6 +580,12 @@ func Stop() {
 		_ = httpSrv.Close()
 		httpSrv = nil
 	}
+	tcpMu.Lock()
+	for id, st := range tcpStreams {
+		st.close()
+		delete(tcpStreams, id)
+	}
+	tcpMu.Unlock()
 	if client != nil {
 		client.Disconnect()
 		client = nil
