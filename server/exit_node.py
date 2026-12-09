@@ -1,6 +1,6 @@
-"""WaTunnel Exit Node (Home Fiber / T450).
+"""WaTunnel Exit Node (Home Fiber / T450) - Zero External Dependencies (Python stdlib).
 
-Receives batched, gzipped HTTP/DNS/TCP requests over WhatsApp (!WTUN_REQ:) via WAHA,
+Receives batched, gzipped HTTP/DNS requests over WhatsApp (!WTUN_REQ:) via WAHA,
 executes them on the home network, compresses responses, and sends them back over
 WhatsApp (!WTUN_RES: or single-file .gz document via /api/sendFile).
 """
@@ -11,16 +11,14 @@ import os
 import socket
 import urllib.error
 import urllib.request
-from flask import Flask, jsonify, request
-
-app = Flask(__name__)
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 WAHA_URL = os.environ.get("WAHA_URL", "http://localhost:3001").rstrip("/")
 WAHA_API_KEY = os.environ.get("WAHA_API_KEY", "")
 WAHA_SESSION = os.environ.get("WAHA_SESSION", "default")
 OWNER_CHAT_ID = os.environ.get("OWNER_CHAT_ID", "")
 PORT = int(os.environ.get("WATUNNEL_PORT", "5065"))
-MAX_INLINE_BYTES = 18000  # Above this, send as a single .gz document via WAHA sendFile
+MAX_INLINE_BYTES = 18000
 
 _SEEN_IDS = set()
 
@@ -80,7 +78,7 @@ def handle_http_req(spec):
     req = urllib.request.Request(url, data=body, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=20) as resp:
-            raw = resp.read(2 * 1024 * 1024)  # 2 MB cap per request
+            raw = resp.read(2 * 1024 * 1024)
             return {
                 "status": resp.status,
                 "headers": dict(resp.headers.items()),
@@ -106,50 +104,65 @@ def handle_dns_req(spec):
         return {"host": host, "ips": [], "error": str(exc)}
 
 
-@app.route("/", methods=["GET"])
-def health():
-    return jsonify({"status": "running", "service": "WaTunnel-ExitNode", "port": PORT})
+class ExitNodeHandler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        print("[WaTunnel]", fmt % args, flush=True)
 
+    def _reply(self, code, obj):
+        raw = json.dumps(obj).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
 
-@app.route("/webhook", methods=["POST"])
-def webhook():
-    data = request.get_json(silent=True) or {}
-    payload = data.get("payload") or {}
-    chat_id = payload.get("from") or ""
-    body = (payload.get("body") or "").strip()
+    def do_GET(self):
+        self._reply(200, {"status": "running", "service": "WaTunnel-ExitNode", "port": PORT})
 
-    if not body.startswith("!WTUN_REQ:") or not chat_id:
-        return jsonify({"ok": True})
-    if OWNER_CHAT_ID and chat_id != OWNER_CHAT_ID:
-        return jsonify({"ok": True, "ignored": "unauthorized"})
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        raw_body = self.rfile.read(length) if length > 0 else b"{}"
+        try:
+            data = json.loads(raw_body.decode("utf-8", errors="replace"))
+        except Exception:
+            return self._reply(400, {"ok": False, "error": "invalid json"})
 
-    try:
-        spec = json.loads(body[len("!WTUN_REQ:"):].strip())
-    except Exception as exc:
-        return jsonify({"ok": False, "error": str(exc)}), 400
+        payload = data.get("payload") or {}
+        chat_id = payload.get("from") or ""
+        body = (payload.get("body") or "").strip()
 
-    req_id = spec.get("id") or ""
-    if not req_id or req_id in _SEEN_IDS:
-        return jsonify({"ok": True, "dedup": True})
-    _SEEN_IDS.add(req_id)
-    if len(_SEEN_IDS) > 500:
-        _SEEN_IDS.clear()
+        if not body.startswith("!WTUN_REQ:") or not chat_id:
+            return self._reply(200, {"ok": True})
+        if OWNER_CHAT_ID and chat_id != OWNER_CHAT_ID:
+            return self._reply(200, {"ok": True, "ignored": "unauthorized"})
 
-    kind = spec.get("kind", "http")
-    result = handle_dns_req(spec) if kind == "dns" else handle_http_req(spec)
-    res_obj = {"id": req_id, "kind": kind, **result}
-    gz_bytes = gzip.compress(json.dumps(res_obj).encode("utf-8"), compresslevel=6)
+        try:
+            spec = json.loads(body[len("!WTUN_REQ:"):].strip())
+        except Exception as exc:
+            return self._reply(400, {"ok": False, "error": str(exc)})
 
-    if len(gz_bytes) <= MAX_INLINE_BYTES:
-        pkt = "!WTUN_RES:" + json.dumps({
-            "id": req_id,
-            "gz_b64": base64.b64encode(gz_bytes).decode("ascii"),
-        })
-        send_text(chat_id, pkt)
-    else:
-        send_gz_file(chat_id, req_id, gz_bytes)
+        req_id = spec.get("id") or ""
+        if not req_id or req_id in _SEEN_IDS:
+            return self._reply(200, {"ok": True, "dedup": True})
+        _SEEN_IDS.add(req_id)
+        if len(_SEEN_IDS) > 500:
+            _SEEN_IDS.clear()
 
-    return jsonify({"ok": True, "id": req_id, "bytes": len(gz_bytes)})
+        kind = spec.get("kind", "http")
+        result = handle_dns_req(spec) if kind == "dns" else handle_http_req(spec)
+        res_obj = {"id": req_id, "kind": kind, **result}
+        gz_bytes = gzip.compress(json.dumps(res_obj).encode("utf-8"), compresslevel=6)
+
+        if len(gz_bytes) <= MAX_INLINE_BYTES:
+            pkt = "!WTUN_RES:" + json.dumps({
+                "id": req_id,
+                "gz_b64": base64.b64encode(gz_bytes).decode("ascii"),
+            })
+            send_text(chat_id, pkt)
+        else:
+            send_gz_file(chat_id, req_id, gz_bytes)
+
+        self._reply(200, {"ok": True, "id": req_id, "bytes": len(gz_bytes)})
 
 
 if __name__ == "__main__":
@@ -157,5 +170,6 @@ if __name__ == "__main__":
     WAHA_URL = os.environ.get("WAHA_URL", WAHA_URL).rstrip("/")
     WAHA_API_KEY = os.environ.get("WAHA_API_KEY", WAHA_API_KEY)
     OWNER_CHAT_ID = os.environ.get("OWNER_CHAT_ID", OWNER_CHAT_ID)
+    srv = ThreadingHTTPServer(("0.0.0.0", PORT), ExitNodeHandler)
     print(f"[WaTunnel] Exit node listening on :{PORT} (WAHA={WAHA_URL})", flush=True)
-    app.run(host="0.0.0.0", port=PORT, threaded=True)
+    srv.serve_forever()
