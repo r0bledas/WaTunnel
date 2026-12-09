@@ -1,0 +1,11 @@
+{
+  "name": "watunnel-termux",
+  "version": "0.1.0",
+  "description": "Local HTTP proxy over WhatsApp (Baileys) for WaTunnel",
+  "main": "proxy.js",
+  "license": "MIT",
+  "dependencies": {
+    "@whiskeysockets/baileys": "^7.0.0-rc14",
+    "pino": "^9.0.0"
+  }
+}
