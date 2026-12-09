@@ -65,7 +65,7 @@ class MainActivity : Activity() {
         val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
 
         val startBtn = makeBtn("START ENGINE") { startEngine() }
-        vpnBtn = makeBtn("VPN: OFF") { toggleVpn() }
+        vpnBtn = makeBtn(if (WaTunnelVpnService.isRunning) "VPN: ON" else "VPN: OFF") { toggleVpn() }
         btnRow.addView(startBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = 12 })
         btnRow.addView(vpnBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         root.addView(btnRow)
@@ -93,6 +93,11 @@ class MainActivity : Activity() {
         root.addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
 
         setContentView(root)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        vpnBtn.text = if (WaTunnelVpnService.isRunning) "VPN: ON" else "VPN: OFF"
     }
 
     private fun makeBtn(label: String, onClick: () -> Unit): Button {
@@ -162,6 +167,7 @@ class MainActivity : Activity() {
     private fun toggleVpn() {
         if (WaTunnelVpnService.isRunning) {
             startService(Intent(this, WaTunnelVpnService::class.java).apply { action = WaTunnelVpnService.ACTION_STOP })
+            stopService(Intent(this, WaTunnelVpnService::class.java))
             vpnBtn.text = "VPN: OFF"
             appendLog("VPN stopped.")
         } else {

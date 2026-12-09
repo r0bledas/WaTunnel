@@ -244,23 +244,43 @@ def handle_tcp_close(spec):
 def handle_http_req(spec):
     url = spec.get("url", "")
     method = (spec.get("method") or "GET").upper()
-    headers = spec.get("headers") or {"User-Agent": "WaTunnel/0.3"}
+    raw_headers = spec.get("headers") or {"User-Agent": "WaTunnel/0.3"}
+    # Strip hop-by-hop & Accept-Encoding so upstream returns plain HTML (our WAHA tunnel already gzips!)
+    headers = {
+        k: v for k, v in raw_headers.items()
+        if k.lower() not in ("accept-encoding", "proxy-connection", "connection", "host")
+    }
+    headers["Accept-Encoding"] = "identity"
     body_b64 = spec.get("body_b64")
     body = base64.b64decode(body_b64) if body_b64 else None
     req = urllib.request.Request(url, data=body, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=20) as resp:
             raw = resp.read(2 * 1024 * 1024)
+            resp_hdrs = dict(resp.headers.items())
+            if (resp.headers.get("Content-Encoding") or "").lower() == "gzip":
+                try:
+                    raw = gzip.decompress(raw)
+                except Exception:
+                    pass
+                resp_hdrs = {k: v for k, v in resp_hdrs.items() if k.lower() != "content-encoding"}
             return {
                 "status": resp.status,
-                "headers": dict(resp.headers.items()),
+                "headers": resp_hdrs,
                 "body_b64": base64.b64encode(raw).decode("ascii"),
             }
     except urllib.error.HTTPError as e:
         raw = e.read(512 * 1024)
+        resp_hdrs = dict(e.headers.items()) if e.headers else {}
+        if e.headers and (e.headers.get("Content-Encoding") or "").lower() == "gzip":
+            try:
+                raw = gzip.decompress(raw)
+            except Exception:
+                pass
+            resp_hdrs = {k: v for k, v in resp_hdrs.items() if k.lower() != "content-encoding"}
         return {
             "status": e.code,
-            "headers": dict(e.headers.items()) if e.headers else {},
+            "headers": resp_hdrs,
             "body_b64": base64.b64encode(raw).decode("ascii"),
         }
     except Exception as exc:

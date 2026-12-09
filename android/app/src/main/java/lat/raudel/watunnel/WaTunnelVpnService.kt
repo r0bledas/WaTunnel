@@ -17,7 +17,7 @@ class WaTunnelVpnService : VpnService() {
             return START_NOT_STICKY
         }
         startTunnel()
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     private fun startTunnel() {
@@ -29,12 +29,15 @@ class WaTunnelVpnService : VpnService() {
             .addRoute("0.0.0.0", 0)
             .addDnsServer("1.1.1.1")
 
-        // Exclude this app (embedded whatsmeow) & WhatsApp so zero-rated transport never loops
-        for (pkg in listOf(packageName, "com.whatsapp", "com.whatsapp.w4b")) {
+        // Exclude this app (embedded whatsmeow), WhatsApp, and LocalSend so zero-rated transport & LAN transfers never break
+        for (pkg in listOf(packageName, "com.whatsapp", "com.whatsapp.w4b", "org.localsend.localsend_app")) {
             try {
                 builder.addDisallowedApplication(pkg)
             } catch (_: Exception) {}
         }
+        try {
+            builder.allowBypass()
+        } catch (_: Exception) {}
 
         // Android 10+ native HTTP proxy routing through our embedded 127.0.0.1:8080 whatsmeow proxy
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -52,6 +55,12 @@ class WaTunnelVpnService : VpnService() {
         } catch (_: Exception) {}
         vpnInterface = null
         isRunning = false
+    }
+
+    override fun onRevoke() {
+        stopTunnel()
+        stopSelf()
+        super.onRevoke()
     }
 
     override fun onDestroy() {
