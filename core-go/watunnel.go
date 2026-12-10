@@ -19,7 +19,6 @@ import (
 	"sync"
 	"time"
 
-	_ "github.com/glebarez/go-sqlite"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/store/sqlstore"
@@ -620,7 +619,7 @@ func Start(dataDir string, cb Callback) error {
 		return err
 	}
 	dbPath := filepath.Join(dataDir, "watunnel.db")
-	container, err := sqlstore.New(context.Background(), "sqlite", "file:"+dbPath+"?_pragma=foreign_keys(1)", waLog.Noop)
+	container, err := sqlstore.New(context.Background(), sqliteDriver, "file:"+dbPath+sqliteDSNParams, waLog.Noop)
 	if err != nil {
 		return err
 	}
